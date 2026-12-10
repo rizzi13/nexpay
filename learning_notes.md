@@ -79,6 +79,7 @@
     - [2. Component 1: WalletRepository.java — Pessimistic Row-Level Locking](#2-component-1-walletrepositoryjava--pessimistic-row-level-locking)
     - [3. Step 2: Financial Transfer DTOs (TransferRequest & PaymentResponse)](#3-step-2-financial-transfer-dtos-transferrequestjava--paymentresponsejava)
     - [4. Step 3: PaymentService.java — Atomic Orchestration & Deterministic Lock Ordering](#4-step-3-paymentservicejava--atomic-orchestration--deterministic-lock-ordering)
+    - [5. Step 4: PaymentController.java — Secure Endpoint & IDOR Prevention](#5-step-4-paymentcontrollerjava--secure-endpoint--idor-prevention)
 
 ---
 
@@ -3124,6 +3125,59 @@ public class PaymentService {
                 .status("SUCCESS")
                 .message("Transfer completed successfully")
                 .build();
+    }
+}
+```
+
+
+---
+
+# 🏛️ Step 4: `PaymentController.java` — Secure Endpoint & IDOR Prevention
+
+### 1. The 3-Pillar Masterclass
+
+#### 1. 🧠 Low-Level Mechanics (`Authentication` & `ThreadLocal` Security Context)
+* `JwtFilter` validates the `Authorization: Bearer <token>` header and stamps `UsernamePasswordAuthenticationToken` into `SecurityContextHolder` (a per-request `ThreadLocal`).
+* Spring MVC's argument resolver extracts `Authentication` from `SecurityContextHolder` and injects it into `transferMoney(Authentication authentication, ...)`.
+* `authentication.getName()` reads the cryptographically signed `sub` (email) claim directly from the verified JWT.
+
+#### 2. 🎯 Production Failure Mode It Solves
+* **IDOR (Insecure Direct Object Reference) Account Takeover:** Never accept `senderEmail` inside the JSON request body. If `senderEmail` came from JSON, any authenticated attacker could forge another user's email and drain their wallet. Deriving the sender exclusively from `authentication.getName()` makes impersonation cryptographically impossible.
+
+#### 3. 🎤 Real Senior/Staff Interview Questions & Punchy Verbal Answers
+* **Q: Why inject `Authentication` as a controller method parameter instead of calling `SecurityContextHolder.getContext().getAuthentication()` directly?**
+  > *"Testability and decoupling. Injecting `Authentication` lets unit tests (`@WebMvcTest` or plain JUnit) pass a mock `Authentication` cleanly without manually mutating and clearing static `ThreadLocal` state in `SecurityContextHolder`."*
+
+### 2. 🔍 Production Source Code (`PaymentController.java`)
+```java
+package com.example.nexpay.payment.controller;
+
+import com.example.nexpay.payment.dto.PaymentResponse;
+import com.example.nexpay.payment.dto.TransferRequest;
+import com.example.nexpay.payment.service.PaymentService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/api/payments")
+@RequiredArgsConstructor
+public class PaymentController {
+
+    private final PaymentService paymentService;
+
+    @PostMapping("/transfer")
+    public ResponseEntity<PaymentResponse> transferMoney(
+            Authentication authentication,
+            @Valid @RequestBody TransferRequest request
+    ) {
+        String senderEmail = authentication.getName();
+        return ResponseEntity.ok(paymentService.transferMoney(senderEmail, request));
     }
 }
 ```
