@@ -31,7 +31,6 @@ public class PaymentService {
         User recipient = userRepository.findByEmail(request.getRecipientEmail())
                 .orElseThrow(() -> new RuntimeException("Recipient not found!"));
 
-        // Acquire row locks in deterministic ascending user ID order to prevent circular-wait deadlocks
         Long firstLockId = Math.min(sender.getId(), recipient.getId());
         Long secondLockId = Math.max(sender.getId(), recipient.getId());
 
