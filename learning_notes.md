@@ -77,6 +77,8 @@
   - [Chapter 10: Day 3 — P2P Money Transfers, Pessimistic Locking & Concurrency Control](#chapter-10-day-3--p2p-money-transfers-pessimistic-locking--concurrency-control)
     - [1. Holistic Domain Masterclass: Concurrency Control, Locking Paradigms & Deadlock Mathematics](#1-holistic-domain-masterclass-concurrency-control-locking-paradigms--deadlock-mathematics)
     - [2. Component 1: WalletRepository.java — Pessimistic Row-Level Locking](#2-component-1-walletrepositoryjava--pessimistic-row-level-locking)
+    - [3. Step 2: Financial Transfer DTOs (TransferRequest & PaymentResponse)](#3-step-2-financial-transfer-dtos-transferrequestjava--paymentresponsejava)
+    - [4. Step 3: PaymentService.java — Atomic Orchestration & Deterministic Lock Ordering](#4-step-3-paymentservicejava--atomic-orchestration--deterministic-lock-ordering)
 
 ---
 
@@ -2906,3 +2908,222 @@ public interface WalletRepository extends JpaRepository<Wallet, Long> {
 ```
 
 ---
+
+
+---
+
+# 🏛️ Step 2: Financial Transfer DTOs (`TransferRequest.java` & `PaymentResponse.java`)
+
+### 1. Holistic Domain: API Boundary Protection & Serialization Pipeline
+Every backend system sits behind an untrusted network. Never bind raw network bytes directly to database `@Entity` objects.
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                      THE ENTERPRISE API BOUNDARY & VALIDATION PIPELINE                          │
+├─────────────────────────────────────────────────────────────────────────────────────────────────┤
+│  1. DESERIALIZATION FIREWALL (Jackson + DTO)                                                    │
+│     • Only fields declared in TransferRequest exist in the target Java class.                   │
+│     • Unknown/malicious fields (e.g., "balance": 999999) are dropped (anti-Mass-Assignment).   │
+│     • JSON numbers are parsed as base-10 char[] into BigDecimal (NO IEEE-754 float drift).      │
+│  2. FAIL-FAST VALIDATION GATE (@Valid / JSR-380 Hibernate Validator)                            │
+│     • Runs IN MEMORY inside Tomcat's worker thread BEFORE your Controller method executes.      │
+│     • Rejects blank emails, invalid formats, nulls, and negative/sub-minimum amounts with 400.  │
+│     • Saves HikariCP database connections and PostgreSQL row locks from garbage requests.       │
+│  3. OUTBOUND PROJECTION (PaymentResponse DTO)                                                   │
+│     • Strips internal DB IDs, password hashes, and JPA lazy-loading proxies.                    │
+│     • Returns remaining balance in 1 network round-trip (eliminates stale read-replica races).  │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 2. The 3-Pillar Masterclass
+
+#### 1. 🧠 Low-Level JVM, Jackson & Validation Mechanics
+* **Jackson `BigDecimal` Deserialization:** `NumberDeserializers.BigDecimalDeserializer` parses raw JSON numeric tokens directly from a `char[]` buffer into `new BigDecimal(char[])` in base-10, avoiding binary IEEE 754 floating-point roundoff errors (`0.1 + 0.2 = 0.30000000000000004`).
+* **`@Valid` Interception:** Spring MVC's `RequestResponseBodyMethodProcessor` invokes Hibernate Validator (`Validator.validate(target)`) in RAM before entering the controller method. Failures throw `MethodArgumentNotValidException`, caught by `GlobalExceptionHandler` to emit an RFC 7807 `400 Bad Request`.
+
+#### 2. 🎯 Production Failure Modes It Solves
+* **The "Reverse-Transfer" (Negative Amount) Exploit:** Without `@DecimalMin("1.0000")`, sending `{"amount": -5000}` would compute `sender - (-5000) = sender + 5000` and `victim + (-5000) = victim - 5000`, stealing money from the recipient!
+* **Mass Assignment / Over-Posting:** Exposing JPA entities in `@RequestBody` allows attackers to inject internal fields (`role`, `id`, `balance`).
+* **Connection Pool Exhaustion (DoS):** Rejecting invalid payloads in memory consumes **0 HikariCP connections**.
+
+#### 3. 🎤 Real Senior/Staff Interview Questions & Punchy Verbal Answers
+* **Q: Why use `@DecimalMin("1.0000")` instead of `@Positive` for payment amounts?**
+  > *"`@Positive` allows micro-dust values like `0.00000001`. Our PostgreSQL column is `NUMERIC(19, 4)`, and business rules enforce a ₹1.0000 minimum transfer to prevent dust-spamming the ledger and exhausting DB locks. `@DecimalMin("1.0000")` enforces both precision alignment and the business floor."*
+* **Q: Why include `senderRemainingBalance` inside `PaymentResponse` instead of making the frontend call `GET /api/wallet/balance` right after?**
+  > *"Latency and Read-After-Write Consistency. Bundling the updated balance saves an entire network round-trip ($O(1)$ hop) and prevents a race condition where an immediate follow-up `GET` hits a stale read-replica."*
+
+### 3. 🔍 Production Source Code (`TransferRequest.java` & `PaymentResponse.java`)
+```java
+package com.example.nexpay.payment.dto;
+
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.math.BigDecimal;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class TransferRequest {
+
+    @NotBlank(message = "Recipient email is required")
+    @Email(message = "Invalid recipient email format")
+    private String recipientEmail;
+
+    @NotNull(message = "Transfer amount is required")
+    @DecimalMin(value = "1.0000", message = "Transfer amount must be at least 1.0000")
+    private BigDecimal amount;
+}
+```
+
+```java
+package com.example.nexpay.payment.dto;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class PaymentResponse {
+
+    private String senderEmail;
+    private String recipientEmail;
+    private BigDecimal amount;
+    private BigDecimal senderRemainingBalance;
+    private LocalDateTime timestamp;
+    private String status;
+    private String message;
+}
+```
+
+---
+
+# 🏛️ Step 3: `PaymentService.java` — Atomic Orchestration & Deterministic Lock Ordering
+
+### 1. Holistic Domain: Transaction Orchestration Spectrum
+```
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                     DISTRIBUTED / TRANSACTIONAL PAYMENT ORCHESTRATION SPECTRUM                   │
+├─────────────────────────────┬────────────────────────────────┬───────────────────────────────────┤
+│ Pattern                     │ How It Works                   │ When Big Tech Uses It             │
+├─────────────────────────────┼────────────────────────────────┼───────────────────────────────────┤
+│ 1. Single-DB ACID           │ One @Transactional boundary +  │ Monoliths / Modular Monoliths     │
+│    (Two-Phase Locking)      │ SELECT FOR UPDATE on both rows │ (NexPay, early Stripe/Paytm)      │
+├─────────────────────────────┼────────────────────────────────┼───────────────────────────────────┤
+│ 2. Optimistic + Retry       │ @Version check on commit,      │ Low-contention ledgers            │
+│    (Compare-And-Swap)       │ retry loop on conflict         │ (Analytics counters, metadata)    │
+├─────────────────────────────┼────────────────────────────────┼───────────────────────────────────┤
+│ 3. Saga Pattern             │ Local TXs + compensating       │ Multi-DB microservices            │
+│    (Eventual Consistency)   │ refund events on failure       │ (Cross-bank NEFT/SWIFT networks)  │
+└─────────────────────────────┴────────────────────────────────┴───────────────────────────────────┘
+```
+
+### 2. The 3-Pillar Masterclass
+
+#### 1. 🧠 Low-Level JVM, Spring AOP & Database Mechanics
+* **How `@Transactional` Works (Spring CGLIB Dynamic Proxy):**
+  1. Intercepts `transferMoney(...)` before method entry.
+  2. Borrows a physical TCP connection from **HikariCP** and executes `SET AUTOCOMMIT = OFF` (`BEGIN`).
+  3. Runs the method body.
+  4. On normal return: executes `COMMIT` and releases all `SELECT FOR UPDATE` row locks.
+  5. On unchecked `RuntimeException`: executes `ROLLBACK`, reverting all balance mutations atomically.
+* **Deterministic Lock Ordering Math:**
+  $$\text{firstLockId} = \min(\text{sender.id}, \text{recipient.id}), \qquad \text{secondLockId} = \max(\text{sender.id}, \text{recipient.id})$$
+  Acquiring exclusive row locks in ascending ID order breaks **Coffman's Circular Wait Condition** in $O(1)$ time.
+* **`BigDecimal.compareTo()` vs `equals()`:** `equals()` compares scale (`100.0` $\neq$ `100.00`), whereas `compareTo()` compares pure numeric value (`< 0` safely detects insufficient funds).
+
+#### 2. 🎯 Production Failure Modes It Solves
+* **Self-Transfer Exploit / Lock Redundancy:** Rejecting `senderEmail.equalsIgnoreCase(recipientEmail)` upfront avoids self-locking and ledger inflation.
+* **Partial Debit / Crash Mid-Transfer:** `@Transactional` guarantees all-or-nothing atomicity—a failure after debiting the sender never leaves money missing.
+* **Concurrent Deadlock Storms:** Eliminates PostgreSQL `ERROR: deadlock detected` rollbacks when A pays B while B simultaneously pays A.
+
+#### 3. 🎤 Real Senior/Staff Interview Questions & Punchy Verbal Answers
+* **Q: What happens if `transferMoney()` throws a checked `Exception` (like `IOException`) instead of `RuntimeException` inside `@Transactional`?**
+  > *"By default, Spring's `@Transactional` ONLY rolls back on unchecked exceptions (`RuntimeException` and `Error`), NOT checked exceptions. Throwing a checked exception without `rollbackFor = Exception.class` causes Spring to commit the partial transaction."*
+* **Q: Why can we read `User` by email before acquiring `FOR UPDATE` locks on `Wallet`?**
+  > *"User primary keys (`BIGSERIAL`) are immutable once created. Reading `User` resolves the immutable IDs so we can deterministically sort `(senderId, recipientId)` before acquiring exclusive locks on the mutable `Wallet` rows."*
+
+### 3. 🔍 Production Source Code (`PaymentService.java`)
+```java
+package com.example.nexpay.payment.service;
+
+import com.example.nexpay.payment.dto.PaymentResponse;
+import com.example.nexpay.payment.dto.TransferRequest;
+import com.example.nexpay.user.model.User;
+import com.example.nexpay.user.repository.UserRepository;
+import com.example.nexpay.wallet.model.Wallet;
+import com.example.nexpay.wallet.repository.WalletRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+
+@Service
+@RequiredArgsConstructor
+public class PaymentService {
+
+    private final UserRepository userRepository;
+    private final WalletRepository walletRepository;
+
+    @Transactional
+    public PaymentResponse transferMoney(String senderEmail, TransferRequest request) {
+        if (senderEmail.equalsIgnoreCase(request.getRecipientEmail())) {
+            throw new RuntimeException("Cannot transfer money to yourself!");
+        }
+
+        User sender = userRepository.findByEmail(senderEmail)
+                .orElseThrow(() -> new RuntimeException("Sender not found!"));
+
+        User recipient = userRepository.findByEmail(request.getRecipientEmail())
+                .orElseThrow(() -> new RuntimeException("Recipient not found!"));
+
+        // Acquire row locks in deterministic ascending user ID order to prevent circular-wait deadlocks
+        Long firstLockId = Math.min(sender.getId(), recipient.getId());
+        Long secondLockId = Math.max(sender.getId(), recipient.getId());
+
+        Wallet firstWallet = walletRepository.findByUserIdWithLock(firstLockId)
+                .orElseThrow(() -> new RuntimeException("Wallet not found for user ID: " + firstLockId));
+
+        Wallet secondWallet = walletRepository.findByUserIdWithLock(secondLockId)
+                .orElseThrow(() -> new RuntimeException("Wallet not found for user ID: " + secondLockId));
+
+        Wallet senderWallet = sender.getId().equals(firstLockId) ? firstWallet : secondWallet;
+        Wallet recipientWallet = recipient.getId().equals(firstLockId) ? firstWallet : secondWallet;
+
+        if (senderWallet.getBalance().compareTo(request.getAmount()) < 0) {
+            throw new RuntimeException("Insufficient balance!");
+        }
+
+        senderWallet.setBalance(senderWallet.getBalance().subtract(request.getAmount()));
+        recipientWallet.setBalance(recipientWallet.getBalance().add(request.getAmount()));
+
+        walletRepository.save(senderWallet);
+        walletRepository.save(recipientWallet);
+
+        return PaymentResponse.builder()
+                .senderEmail(sender.getEmail())
+                .recipientEmail(recipient.getEmail())
+                .amount(request.getAmount())
+                .senderRemainingBalance(senderWallet.getBalance())
+                .timestamp(LocalDateTime.now())
+                .status("SUCCESS")
+                .message("Transfer completed successfully")
+                .build();
+    }
+}
+```
